@@ -28,7 +28,7 @@ Cargo lockfile and the package recipe in `arch/`. The recipe also runs the tests
 cargo test --locked
 cargo build --locked --release
 (cd arch && makepkg -s)
-sudo pacman -U arch/opengps-mt6885-0.3.0-1-aarch64.pkg.tar.zst
+sudo pacman -U arch/opengps-mt6885-0.3.1-1-aarch64.pkg.tar.zst
 ```
 
 Supply the stock library from this phone as a local file. The extractor
