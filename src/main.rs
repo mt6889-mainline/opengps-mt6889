@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 use opengps_mt6885::{engine, gpsdl, nav, protocol};
-use protocol::{Transport, invalid};
+use protocol::{Band, Transport, invalid};
 use std::{
     env,
     fs::{self, OpenOptions},
@@ -36,9 +36,10 @@ fn gps_time() -> io::Result<f64> {
 }
 fn run(mut client: Option<UnixStream>, duration: Option<Duration>) -> io::Result<()> {
     let bytes = fs::read(IMAGE)?;
-    let image = protocol::firmware(&bytes)?;
+    let image = Band::L1.firmware(&bytes)?;
     let mut link = gpsdl::Link::open()?;
-    protocol::download(&mut link, &image[8..])?;
+    protocol::configure(&mut link, Band::L1, false, &image[8..])?;
+    protocol::boot(&mut link, &image[8..])?;
     link.running = true;
     let mut engine = engine::Engine::default();
     let start = Instant::now();
@@ -90,9 +91,14 @@ fn main() -> io::Result<()> {
                 .ok_or_else(|| invalid("expected 5 to 3600 seconds"))?;
             run(None, Some(Duration::from_secs(seconds)))
         }
-        [cmd, source, dest] if cmd == "--extract" => {
+        [cmd, source, dest] if cmd == "--extract" || cmd == "--extract-l5" => {
             let library = fs::read(source)?;
-            let image = protocol::firmware(&library)?;
+            let band = if cmd == "--extract-l5" {
+                Band::L5
+            } else {
+                Band::L1
+            };
+            let image = band.firmware(&library)?;
             OpenOptions::new()
                 .create_new(true)
                 .write(true)
@@ -101,7 +107,7 @@ fn main() -> io::Result<()> {
                 .write_all(image)
         }
         _ => Err(invalid(
-            "expected --socket, --test SECONDS or --extract LIBRARY OUTPUT",
+            "expected --socket, --test SECONDS or --extract[-l5] LIBRARY OUTPUT",
         )),
     }
 }

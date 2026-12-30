@@ -1,14 +1,42 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! MT6885 L1 E1 framing and ROM download. The stock library is never executed.
+//! MT6885 L1 and L5 E1 framing and ROM download. The stock library is never executed.
 use sha2::{Digest, Sha256};
 use std::{
     collections::VecDeque,
     io::{self, Error, ErrorKind},
 };
 
-const HEADER: [u16; 4] = [34835, 0x7400, 0x7404, 0x007b];
-const HASH: &str = "a0ff4e95e3004c859814d7f676aa1ecb72d3e70d885967fa06f130d6193279de";
-const SIZE: usize = 69678;
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Band {
+    L1,
+    L5,
+}
+
+impl Band {
+    fn header(self) -> [u16; 4] {
+        match self {
+            Self::L1 => [34835, 0x7400, 0x7404, 0x007b],
+            Self::L5 => [18312, 0x6000, 0x6004, 0x007b],
+        }
+    }
+    pub fn firmware(self, bytes: &[u8]) -> io::Result<&[u8]> {
+        let words16 = self.header();
+        let size = 8 + 2 * usize::from(words16[0]);
+        let header = words(&words16);
+        let hash = match self {
+            Self::L1 => "a0ff4e95e3004c859814d7f676aa1ecb72d3e70d885967fa06f130d6193279de",
+            Self::L5 => "6a02b245b45d5665e1be6baaa965f277cb7c26f48824bd0332693c3c95796ffa",
+        };
+        for (i, _) in bytes.windows(8).enumerate().filter(|(_, b)| *b == header) {
+            if let Some(image) = bytes.get(i..i + size)
+                && digest(image) == hash
+            {
+                return Ok(image);
+            }
+        }
+        Err(invalid("no verified MT6885 E1 image for this band"))
+    }
+}
 
 pub fn invalid(message: &'static str) -> Error {
     Error::new(ErrorKind::InvalidData, message)
@@ -21,31 +49,20 @@ fn digest(bytes: &[u8]) -> String {
         .collect()
 }
 
-pub fn firmware(bytes: &[u8]) -> io::Result<&[u8]> {
-    let header = words(&HEADER);
-    for (i, _) in bytes.windows(8).enumerate().filter(|(_, b)| *b == header) {
-        if let Some(image) = bytes.get(i..i + SIZE)
-            && digest(image) == HASH
-        {
-            return Ok(image);
-        }
-    }
-    Err(invalid("no verified MT6885 L1 E1 image"))
-}
-
 pub fn words(data: &[u16]) -> Vec<u8> {
     data.iter().flat_map(|x| x.to_le_bytes()).collect()
 }
 
-// The board uses the 26 MHz reference on co-clock buffer 2, L1 only.
+// The board uses the 26 MHz reference on co-clock buffer 2.
 // Keep the calibration words in the order used by the E1 ROM.
-fn config(n: u16) -> Vec<u8> {
+fn config(band: Band, dual: bool, n: u16) -> Vec<u8> {
     let mut fields = vec![26, 0, 0, 451, 677, 0, 0];
-    fields.extend(HEADER);
+    fields.extend(band.header());
+    let mask = if dual { 3 } else { 1 };
     fields.extend([
         n, 0, 0, 5, 157, 15471, 35208, 1186, 2, 220, 193, 40, 19036, 30, 14277, 40, 19036, 25999,
         7, 1, 40, 255, 128, 71, 100, 80, 216, 80, 187, 3, 60, 111, 137, 136, 2, 251, 1, 0x6885,
-        0x0a00, 0, 1, 0x4f4e,
+        0x0a00, 0, mask, 0x4f4e,
     ]);
     words(&fields)
 }
@@ -70,12 +87,21 @@ pub trait Transport {
     fn receive(&mut self) -> io::Result<(u16, Vec<u8>)>;
 }
 
-pub fn download(link: &mut impl Transport, payload: &[u8]) -> io::Result<()> {
+pub fn configure(
+    link: &mut impl Transport,
+    band: Band,
+    dual: bool,
+    payload: &[u8],
+) -> io::Result<()> {
     let blocks = chunks(payload);
     if !(1..=254).contains(&blocks.len()) {
         return Err(invalid("bad firmware length"));
     }
-    link.send(0xfe08, &config(blocks.len() as u16))?;
+    link.send(0xfe08, &config(band, dual, blocks.len() as u16))
+}
+
+pub fn boot(link: &mut impl Transport, payload: &[u8]) -> io::Result<()> {
+    let blocks = chunks(payload);
     let (kind, ack) = link.receive()?;
     if kind != 0xfe31 || ack != [0, 0, 0x13, 0x19, 0, 0, 0, 0, 0, 0] {
         return Err(invalid("unexpected GPS ROM response"));
@@ -191,7 +217,7 @@ mod tests {
     #[test]
     fn configuration_and_split() {
         assert_eq!(
-            digest(&config(50)),
+            digest(&config(Band::L1, false, 50)),
             "9b739f2b765b1e354827de8341c3a98ba22c139189ff4fa7eee2990782eb6eeb"
         );
         let mut buf = vec![0u8; 2800];
@@ -201,7 +227,19 @@ mod tests {
             chunks(&buf).iter().map(|b| b.len()).collect::<Vec<_>>(),
             [700, 700, 1400]
         );
-        assert!(firmware(&buf).is_err());
+        assert!(Band::L1.firmware(&buf).is_err());
+        assert!(Band::L5.firmware(&buf).is_err());
+    }
+    #[test]
+    fn dual_profiles() {
+        assert_eq!(
+            digest(&config(Band::L1, true, 50)),
+            "ebe232ecc0e5b0bc4b8d6c7578372ebbea1c2ac50c068497d0ad6b34be1ddd1c"
+        );
+        assert_eq!(
+            digest(&config(Band::L5, true, 28)),
+            "17b870dd6fd78b7a925e6f854150ed1825199eef05d7c26de679d77eeca77451"
+        );
     }
     #[test]
     fn fragments_and_checksum() {
@@ -234,7 +272,7 @@ mod tests {
                 })
             }
         }
-        assert!(download(&mut Fake(0), &[0; 1400]).is_ok());
-        assert!(download(&mut Fake(0), &[0; 1500]).is_err());
+        assert!(boot(&mut Fake(0xfe08), &[0; 1400]).is_ok());
+        assert!(boot(&mut Fake(0xfe08), &[0; 1500]).is_err());
     }
 }
