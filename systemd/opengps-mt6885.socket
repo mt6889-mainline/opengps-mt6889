@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+[Unit]
+Description=MT6885 native GPS for dmail
+Before=dmail.service
+ConditionPathExists=/var/lib/opengps-mt6885/mt6885-l1-e1.bin
+
+[Socket]
+ListenStream=/run/opengps-mt6885/location.sock
+SocketMode=0600
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

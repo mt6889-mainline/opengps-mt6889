@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+[Unit]
+Description=MT6885 native GPS receiver
+Requires=opengps-mt6885.socket
+After=opengps-mt6885.socket
+
+[Service]
+ExecStart=/usr/lib/opengps-mt6885/opengps-mt6885 --socket
+LimitCORE=0
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectHome=yes
+RestrictAddressFamilies=AF_UNIX
+DevicePolicy=closed
+DeviceAllow=/dev/gpsdl0 rw
