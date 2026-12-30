@@ -2,3 +2,4 @@
 //! Native MT6885 GPS L1 receiver for the OPPO Reno5 Pro.
 pub mod protocol;
 pub mod gpsdl;
+pub mod nav;
