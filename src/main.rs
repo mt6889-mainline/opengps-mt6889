@@ -68,7 +68,7 @@ fn read_epoch(engine: &mut engine::Engine, link: &mut gpsdl::Link, band: Band) -
             *byte = (*byte ^ 0xca).rotate_right(3);
         }
         let now = gps_time()?;
-        if engine.feed(link, band, kind, &payload, now)? {
+        if engine.feed(band, kind, &payload, now)? {
             return Ok(now);
         }
     }
@@ -107,6 +107,7 @@ fn session(
                 return Err(invalid("L5 fell behind L1"));
             }
         }
+        engine.schedule(&mut link, l5.as_mut(), now)?;
         let packet = engine.epoch(now);
         if engine.epochs().is_multiple_of(30) {
             engine.report(now);
