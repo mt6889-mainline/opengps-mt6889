@@ -17,6 +17,13 @@ struct Tracker {
     last_ms: Option<u32>,
     epochs: u64,
     peak: usize,
+    measurements: u64,
+    candidates: u64,
+    peak_state: u8,
+    placeholders: u64,
+    lock_reports: u64,
+    strongest: u8,
+    priority: u32,
 }
 
 #[derive(Default)]
@@ -43,23 +50,34 @@ impl Tracker {
             dcxo.extend(words(&[t, 0, 0, 0]));
         }
         link.send(0xfe10, &dcxo)?;
-        let z = (((now + 1.) % WEEK) / 1.5) as u32 as u16;
+        // E1 FE01 includes a full Z count, high half-word first, and
+        // three trailing mode bytes. The older 17-byte form drops the MSBs.
+        let z = (((now + 1.) % WEEK) / 1.5) as u32;
         let mut time = words(&[0xfffd, 0xffff, 0x1bb4, 0, 0]);
-        time.extend([0, 1, 0]);
-        time.extend(words(&[z, 0]));
+        time.push(0);
+        time.extend(words(&[(z >> 16) as u16, z as u16]));
+        time.extend([0; 3]);
         link.send(0xfe01, &time)?;
         link.send(0xfe03, &[0, 0])?;
-        // Preserve tracks and ongoing acquisitions. Rotate the remaining
-        // slots to cover the eight PRNs outside each 24-channel window.
+        // Keep active acquisitions first. Prefer satellites heard on L1
+        // for the second receiver, then rotate the remaining search slots.
         let first = (self.epochs / 55 % 4) as usize * 8;
-        let order = (0..32).filter(|&i| self.channels[i].state >= 12).chain(
-            (first..32)
-                .chain(0..first)
-                .filter(|&i| self.channels[i].state < 12),
-        );
-        let mut search = vec![1, 0x2e];
-        for i in order.take(24) {
+        let rank = |i: usize| {
+            if self.channels[i].state >= 12 {
+                0
+            } else if self.priority & (1 << i) != 0 {
+                1
+            } else {
+                2
+            }
+        };
+        let mut search = vec![1, 0];
+        for i in (0..3)
+            .flat_map(|r| (first..32).chain(0..first).filter(move |&i| rank(i) == r))
+            .take(24)
+        {
             search.extend([i as u8 + 1, 1]);
+            search[1] += 1;
         }
         link.send(0xfe03, &search)?;
         link.send(0xfe1c, &[])?;
@@ -80,8 +98,14 @@ impl Tracker {
         match kind {
             0xfe42 if p.len() == thermal => self.temp = Some(u16::from_le_bytes([p[12], p[13]])),
             0xfe29 if p.len() == 67 && p[2] == 1 && (1..=32).contains(&p[1]) => {
+                self.measurements += 1;
+                self.candidates += u64::from(p[6] >= 12);
+                self.peak_state = self.peak_state.max(p[6]);
+                self.lock_reports += u64::from(p[6] == 64);
+                self.strongest = self.strongest.max(p[3]);
                 self.channels[usize::from(p[1] - 1)] = Channel::parse(p)
             }
+            0xfe29 => self.placeholders += 1,
             0xfe2c => {
                 if p.len() != clock {
                     return Err(invalid("bad GPS clock report"));
@@ -124,7 +148,16 @@ impl Engine {
         if kind == 0xfe2b && p.len() == 46 && (1..=32).contains(&p[2]) {
             self.clean += u64::from(self.nav[usize::from(p[2] - 1)].feed(p, now));
         }
-        self.l1.feed(link, band, kind, p, now)
+        let ready = self.l1.feed(link, band, kind, p, now)?;
+        if ready {
+            self.l5.priority = self
+                .l1
+                .channels
+                .iter()
+                .enumerate()
+                .fold(0, |mask, (i, c)| mask | (u32::from(c.state == 64) << i));
+        }
+        Ok(ready)
     }
 
     // Both DSPs report the same millisecond counter, sometimes 2 ms apart.
@@ -231,8 +264,17 @@ impl Engine {
         );
         if self.l5.epochs > 0 {
             eprintln!(
-                "l5_epochs={} l5_peak_locked={} paired={} within_100m={}",
-                self.l5.epochs, self.l5.peak, self.paired, self.close
+                "l5_epochs={} l5_peak_locked={} paired={} within_100m={} measurements={} lock_reports={} peak_cn0={} candidates={} peak_state={} other_channels={}",
+                self.l5.epochs,
+                self.l5.peak,
+                self.paired,
+                self.close,
+                self.l5.measurements,
+                self.l5.lock_reports,
+                self.l5.strongest,
+                self.l5.candidates,
+                self.l5.peak_state,
+                self.l5.placeholders
             );
         }
     }
@@ -250,6 +292,28 @@ mod tests {
         fn receive(&mut self) -> io::Result<(u16, Vec<u8>)> {
             unreachable!()
         }
+    }
+    #[test]
+    fn e1_clock_and_search_payloads() {
+        let mut mock = Mock(vec![]);
+        let mut t = Tracker {
+            temp: Some(24500),
+            priority: 1 << 31,
+            ..Tracker::default()
+        };
+        t.channels[23].state = 24;
+        t.command(&mut mock, 0, 150000. - 1.).unwrap();
+        let time = &mock.0[2].1;
+        assert_eq!(time.len(), 18);
+        assert_eq!(&time[11..15], &words(&[1, 34464]));
+        let list = &mock.0[4].1;
+        assert_eq!(list[1] as usize, (list.len() - 2) / 2);
+        assert_eq!(&list[..6], &[1, 24, 24, 1, 32, 1]);
+        let mut mask = 0u32;
+        for entry in list[2..].as_chunks::<2>().0 {
+            mask |= 1 << (entry[0] - 1);
+        }
+        assert_eq!(mask.count_ones(), 24);
     }
     #[test]
     fn separate_search_clocks_and_satellites() {
