@@ -1,6 +1,6 @@
 [package]
 name = "opengps-mt6885"
-version = "0.3.1"
+version = "0.3.2"
 edition = "2024"
 license = "GPL-2.0-or-later"
 description = "MT6885 native GPS L1 and L5 receiver for dmail"

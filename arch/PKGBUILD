@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Run makepkg from arch/ in the receiver checkout.
 pkgname=opengps-mt6885
-pkgver=0.3.1
+pkgver=0.3.2
 pkgrel=1
 pkgdesc='On-demand MT6885 GPS L1 and L5 receiver for dmail'
 arch=('aarch64')

@@ -10,7 +10,7 @@ The runtime has no Android, Python, NumPy, gpsd or network dependency.
 - OPPO Reno5 Pro MT6889 with `oppo,cph2201` and `mediatek,mt6885` in the device tree.
 - MT6885 GPSDL L1 at `/dev/gpsdl0`, 26 MHz co-clock on buffer 2, ioctl 11 returning `0x21`.
 - The owner's MT6885 E1 L1 image and a reasonably accurate system clock.
-- Phonewave with the MT6885 backend in `services/modem/dmail/src/mt6885.rs`.
+- Phonewave with the OpenGPS client in `services/modem/dmail/src/opengps.rs`.
   When the phone boots its own copy of dmail, update that copy too.
 
 This implementation starts cold. It doesn't request network assistance or
@@ -28,7 +28,7 @@ Cargo lockfile and the package recipe in `arch/`. The recipe also runs the tests
 cargo test --locked
 cargo build --locked --release
 (cd arch && makepkg -s)
-sudo pacman -U arch/opengps-mt6885-0.3.1-1-aarch64.pkg.tar.zst
+sudo pacman -U arch/opengps-mt6885-0.3.2-1-aarch64.pkg.tar.zst
 ```
 
 Supply the stock library from this phone as a local file. The extractor
@@ -54,14 +54,25 @@ sudo /usr/lib/opengps-mt6885/opengps-mt6885 --extract-l5 /path/to/libmnl.so \
 ```
 
 An updated dmail requests both signal tables and counts each satellite
-once. The receiver compares L1 and L5 code timing for diagnostics. The
-position solver still uses only L1. If L5 cannot start, the service closes
+once. The receiver schedules both bands against a shared millisecond tick
+and compares code timing for observations up to two milliseconds apart.
+The position solver still uses only L1. If L5 cannot start, the service closes
 both links and reopens L1. Use `--test-dual 180` to test both links
 without automatic fallback.
 
 ### Service selection
 
-dmail selects the receiver at startup. Reboot with the updated Phonewave
+Phonewave selects the receiver in
+`devices/cph2201/boot/tail/dmail/device.toml`. Keep the existing modem
+sections. An override at `/etc/dmail/device.toml` replaces the entire file.
+
+```toml
+[opengps]
+socket = "/run/opengps-mt6885/location.sock"
+```
+
+Install the compatible dmail binary together with this profile. Older
+versions reject the new section. Reboot with the updated Phonewave
 image, or restart an updated dmail once the phone is idle and clear of
 calls. Restarting dmail temporarily interrupts cellular service. GeoClue
 uses the existing dmail NMEA socket configured by Phonewave. The package
