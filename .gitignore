@@ -1,0 +1,5 @@
+/target/
+/arch/pkg/
+/arch/src/
+/arch/*.pkg.tar.*
+__pycache__/
