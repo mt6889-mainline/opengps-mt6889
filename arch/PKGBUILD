@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Run makepkg from arch/ in the receiver checkout.
 pkgname=opengps-mt6885
-pkgver=0.2.0
+pkgver=0.3.0
 pkgrel=1
-pkgdesc='On-demand MT6885 GPS L1 receiver for dmail'
+pkgdesc='On-demand MT6885 GPS L1 and L5 receiver for dmail'
 arch=('aarch64')
 license=('GPL-2.0-or-later')
 depends=('glibc' 'gcc-libs' 'systemd' 'dmail' 'geoclue')
@@ -25,5 +25,5 @@ package() {
     install -Dm755 "$srcdir/target/aarch64-unknown-linux-gnu/release/$pkgname" "$pkgdir/usr/lib/$pkgname/$pkgname"
     install -Dm644 -t "$pkgdir/usr/lib/systemd/system" systemd/$pkgname.{socket,service}
     install -Dm644 -t "$pkgdir/etc/geoclue/conf.d" systemd/95-$pkgname.conf
-    install -Dm644 -t "$pkgdir/usr/share/doc/$pkgname" README.md
+    install -Dm644 -t "$pkgdir/usr/share/doc/$pkgname" README.md PROTOCOL.md
 }

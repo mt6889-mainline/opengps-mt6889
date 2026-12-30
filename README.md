@@ -1,6 +1,6 @@
 # OpenGPS for MT6885
 
-A native Rust GPS L1 C/A receiver for the OPPO Reno5 Pro on Linux. It
+A native Rust GPS L1 C/A and L5 receiver for the OPPO Reno5 Pro on Linux. It
 loads the phone's GPS DSP, tracks satellites and computes a position locally.
 Phonewave's `dmail` serves Denial Settings over D-Bus and GeoClue over NMEA.
 The runtime has no Android, Python, NumPy, gpsd or network dependency.
@@ -16,7 +16,7 @@ The runtime has no Android, Python, NumPy, gpsd or network dependency.
 This implementation starts cold. It doesn't request network assistance or
 save a last position. Leave the phone stationary with an open view of the
 sky. Indoor reception can show satellites for minutes without a usable fix.
-L5, other constellations, speed, heading and calibrated accuracy estimates
+Other constellations, speed, heading and calibrated accuracy estimates
 are outside the current receiver's capabilities.
 
 ## Build and install
@@ -28,7 +28,7 @@ Cargo lockfile and the package recipe in `arch/`. The recipe also runs the tests
 cargo test --locked
 cargo build --locked --release
 (cd arch && makepkg -s)
-sudo pacman -U arch/opengps-mt6885-0.2.0-1-aarch64.pkg.tar.zst
+sudo pacman -U arch/opengps-mt6885-0.3.0-1-aarch64.pkg.tar.zst
 ```
 
 Supply the stock library from this phone as a local file. The extractor
@@ -41,6 +41,25 @@ sudo /usr/lib/opengps-mt6885/opengps-mt6885 --extract /path/to/libmnl.so \
     /var/lib/opengps-mt6885/mt6885-l1-e1.bin
 sudo systemctl enable --now opengps-mt6885.socket
 ```
+
+### Optional L5 tracking
+
+For dual-band reception, install the matching E1 image alongside the L1
+image and use a kernel with `/dev/gpsdl1`. The next session will use both
+receivers. Remove the L5 image between sessions to return to L1 alone.
+
+```sh
+sudo /usr/lib/opengps-mt6885/opengps-mt6885 --extract-l5 /path/to/libmnl.so \
+    /var/lib/opengps-mt6885/mt6885-l5-e1.bin
+```
+
+An updated dmail requests both signal tables and counts each satellite
+once. The receiver compares L1 and L5 code timing for diagnostics. The
+position solver still uses only L1. If L5 cannot start, the service closes
+both links and reopens L1. Use `--test-dual 180` to test both links
+without automatic fallback.
+
+### Service selection
 
 dmail selects the receiver at startup. Reboot with the updated Phonewave
 image, or restart an updated dmail once the phone is idle and clear of
@@ -79,7 +98,7 @@ reception. Closing a second descriptor can stop the running receiver.
 1. [GPSDL](src/gpsdl.rs) locks the runtime directory, checks for other
    owners and guards blocking operations with timeouts. The driver lacks a
    poll callback. [Framing](src/protocol.rs) verifies the image, sends FE08
-   and 50 FE0C transfers, and checks every acknowledgement.
+   and 50 L1 or 28 L5 FE0C transfers, and checks every acknowledgement.
 2. [The engine](src/engine.rs) processes FE42 temperature, FE29 ranging,
    FE2B navigation and FE2C clock reports. It rotates search slots across
    GPS PRNs 1–32 while preserving acquisitions. [Navigation](src/nav.rs)
