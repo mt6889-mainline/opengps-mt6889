@@ -4,7 +4,7 @@ use protocol::{Band, Transport, invalid};
 use std::{
     env,
     fs::{self, OpenOptions},
-    io::{self, ErrorKind, Write},
+    io::{self, ErrorKind, Read, Write},
     os::fd::FromRawFd,
     os::unix::{
         fs::OpenOptionsExt,
@@ -15,7 +15,33 @@ use std::{
 const L5_IMAGE: &str = "/var/lib/opengps-mt6885/mt6885-l5-e1.bin";
 const IMAGE: &str = "/var/lib/opengps-mt6885/mt6885-l1-e1.bin";
 
-fn accept() -> io::Result<UnixStream> {
+struct Client {
+    stream: UnixStream,
+    extended: bool,
+}
+impl Client {
+    fn negotiate(mut stream: UnixStream) -> io::Result<Self> {
+        stream.set_write_timeout(Some(Duration::from_millis(250)))?;
+        stream.set_read_timeout(Some(Duration::from_millis(100)))?;
+        // Legacy readers wait for the first report without sending a request.
+        let mut byte = [0];
+        let extended = match stream.read_exact(&mut byte) {
+            Ok(()) if byte == [2] => true,
+            Ok(()) => return Err(invalid("unsupported report version")),
+            Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => false,
+            Err(e) => return Err(e),
+        };
+        Ok(Self { stream, extended })
+    }
+    fn send(&mut self, mut packet: [u8; engine::V2_SIZE]) -> io::Result<()> {
+        if self.extended {
+            return self.stream.write_all(&packet);
+        }
+        packet[..4].copy_from_slice(b"OGP1");
+        self.stream.write_all(&packet[..engine::V1_SIZE])
+    }
+}
+fn accept() -> io::Result<Client> {
     if env::var("LISTEN_FDS").as_deref() != Ok("1")
         || env::var("LISTEN_PID").ok() != Some(std::process::id().to_string())
         || unsafe { libc::fcntl(3, libc::F_GETFD) } < 0
@@ -25,8 +51,7 @@ fn accept() -> io::Result<UnixStream> {
     // systemd assigns the first listening descriptor to fd 3.
     let listener = unsafe { UnixListener::from_raw_fd(3) };
     let (stream, _) = listener.accept()?;
-    stream.set_write_timeout(Some(Duration::from_millis(250)))?;
-    Ok(stream)
+    Client::negotiate(stream)
 }
 fn gps_time() -> io::Result<f64> {
     Ok(SystemTime::now()
@@ -51,7 +76,7 @@ fn read_epoch(engine: &mut engine::Engine, link: &mut gpsdl::Link, band: Band) -
 }
 
 fn session(
-    client: &mut Option<UnixStream>,
+    client: &mut Option<Client>,
     duration: Option<Duration>,
     image: &[u8],
     secondary: Option<&[u8]>,
@@ -87,13 +112,18 @@ fn session(
             engine.report(now);
         }
         if let Some(s) = client.as_mut() {
-            match s.write_all(&packet) {
+            match s.send(packet) {
                 Err(e)
                     if matches!(e.kind(), ErrorKind::BrokenPipe | ErrorKind::ConnectionReset) =>
                 {
                     break;
                 }
-                result => result?,
+                // Do not retry a partially written report on a new session.
+                Err(e) => {
+                    client.take();
+                    return Err(e);
+                }
+                Ok(()) => (),
             }
         }
     }
@@ -104,7 +134,7 @@ fn session(
     link.reset()
 }
 
-fn run(mut client: Option<UnixStream>, duration: Option<Duration>, dual: bool) -> io::Result<()> {
+fn run(mut client: Option<Client>, duration: Option<Duration>, dual: bool) -> io::Result<()> {
     let bytes = fs::read(IMAGE)?;
     let image = &Band::L1.firmware(&bytes)?[8..];
     if dual {
@@ -159,5 +189,36 @@ fn main() -> io::Result<()> {
         _ => Err(invalid(
             "expected --socket, --test[-dual] SECONDS or --extract[-l5] LIBRARY OUTPUT",
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn old_and_new_clients() {
+        for extended in [false, true] {
+            let (rx, mut tx) = UnixStream::pair().unwrap();
+            if extended {
+                tx.write_all(&[2]).unwrap();
+            }
+            let mut client = Client::negotiate(rx).unwrap();
+            let mut packet = [0u8; engine::V2_SIZE];
+            packet[..4].copy_from_slice(b"OGP2");
+            packet[108] = 30;
+            client.send(packet).unwrap();
+            client.send(packet).unwrap();
+            drop(client);
+            let mut data = vec![];
+            tx.read_to_end(&mut data).unwrap();
+            let n = if extended { 172 } else { 108 };
+            assert_eq!(data.len(), 2 * n);
+            for chunk in data.chunks_exact(n) {
+                assert_eq!(&chunk[..4], if extended { b"OGP2" } else { b"OGP1" });
+                if extended {
+                    assert_eq!(chunk[108], 30);
+                }
+            }
+        }
     }
 }

@@ -7,6 +7,9 @@ use crate::{
 };
 use std::{collections::VecDeque, io};
 
+pub const V1_SIZE: usize = 108;
+pub const V2_SIZE: usize = V1_SIZE + 64;
+
 #[derive(Default)]
 struct Tracker {
     channels: [Channel; 32],
@@ -135,11 +138,24 @@ impl Engine {
         self.l5.channels.fill(Channel::default());
         true
     }
-    pub fn epoch(&mut self, now: f64) -> [u8; 108] {
+    pub fn epoch(&mut self, now: f64) -> [u8; V2_SIZE] {
+        let mut out = [0; V2_SIZE];
+        out[..4].copy_from_slice(b"OGP2");
         if let (Some(a), Some(b)) = (self.l1.last_ms, self.l5.last_ms) {
             let skew = b.wrapping_sub(a) as i32;
             if skew.unsigned_abs() <= 2 {
-                for (l1, l5) in self.l1.channels.iter().zip(self.l5.channels.iter()) {
+                for (i, (l1, l5)) in self
+                    .l1
+                    .channels
+                    .iter()
+                    .zip(self.l5.channels.iter())
+                    .enumerate()
+                {
+                    if l5.state == 64 {
+                        out[V1_SIZE + 2 * i] = l5.cn0;
+                        out[V1_SIZE + 2 * i + 1] =
+                            1 | (u8::from(self.nav[i].orbit(now).is_some()) << 2);
+                    }
                     if let Some(d) = l1.range_difference(l5, skew) {
                         self.paired += 1;
                         self.close += u64::from(d.abs() < 100.);
@@ -149,8 +165,6 @@ impl Engine {
             }
         }
         let tow = now % WEEK;
-        let mut out = [0; 108];
-        out[..4].copy_from_slice(b"OGP1");
         let mut obs = Vec::new();
         let mut used = Vec::new();
         let mut synced = 0;
@@ -259,7 +273,9 @@ mod tests {
         assert_eq!(mock.0[0].1, words(&[0, 1000]));
         assert_eq!(mock.0[7].1, words(&[0, 998]));
         assert!(!gps.needs_l5());
-        gps.epoch(now);
+        let report = gps.epoch(now);
+        assert_eq!(&report[48..50], &[35, 1]);
+        assert_eq!(&report[V1_SIZE + 4..V1_SIZE + 6], &[35, 1]);
         assert_eq!(gps.paired, 1);
         assert!(gps.l5.channels.iter().all(|m| m.state == 0));
         gps.l1.last_ms = Some(1000);
@@ -267,11 +283,11 @@ mod tests {
         gps.l5.last_ms = Some(2000);
         gps.l5.channels[2] = Channel::parse(&ch);
         assert!(!gps.needs_l5());
-        gps.epoch(now + 1.);
+        assert_eq!(gps.epoch(now + 1.)[V1_SIZE..], [0; 64]);
         assert_eq!(gps.l5.channels[2].state, 64);
         assert_eq!(gps.paired, 1);
         gps.l1.last_ms = Some(2000);
-        gps.epoch(now + 2.);
+        assert_eq!(gps.epoch(now + 2.)[V1_SIZE + 4..V1_SIZE + 6], [35, 1]);
         assert_eq!(gps.l5.channels[2].state, 0);
         assert!(
             gps.feed(&mut mock, Band::L5, 0xfe2c, &[0; 54], now)
@@ -322,7 +338,8 @@ mod tests {
             clock[2] = i;
             assert!(gps.feed(&mut mock, Band::L1, 0xfe2c, &clock, t).unwrap());
             let report = gps.epoch(t);
-            assert_eq!(&report[..4], b"OGP1");
+            assert_eq!(&report[..4], b"OGP2");
+            assert_eq!(report[V1_SIZE..], [0; 64]);
             let time = i64::from_le_bytes(report[4..12].try_into().unwrap());
             if i != 2 {
                 assert_eq!(time, 0);
@@ -333,7 +350,7 @@ mod tests {
             assert!((field(12) - 51.4769).abs() < 0.0001 && (field(20) + 0.0005).abs() < 0.0001);
             assert!((field(28) - 70.).abs() < 25. && (0.1..10.).contains(&field(36)));
             assert!(
-                report[44..]
+                report[44..V1_SIZE]
                     .as_chunks::<2>()
                     .0
                     .iter()
