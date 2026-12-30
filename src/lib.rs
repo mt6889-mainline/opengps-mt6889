@@ -3,3 +3,4 @@
 pub mod protocol;
 pub mod gpsdl;
 pub mod nav;
+pub mod solve;
