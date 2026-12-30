@@ -17,3 +17,4 @@ ProtectHome=yes
 RestrictAddressFamilies=AF_UNIX
 DevicePolicy=closed
 DeviceAllow=/dev/gpsdl0 rw
+DeviceAllow=/dev/gpsdl1 rw

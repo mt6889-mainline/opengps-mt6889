@@ -23,6 +23,23 @@ impl Channel {
             chips: f64::from(p[25]) * 65536. + f64::from(word(27)) + f64::from(word(29)) / 65536.,
         }
     }
+    // Diagnostic code comparison only. L5 chips run at ten times the L1
+    // C/A rate. Subtract the DSP epoch offset before comparing code delays.
+    pub fn range_difference(&self, l5: &Self, skew_ms: i32) -> Option<f64> {
+        if self.state != 64 || l5.state != 64 || self.chips >= 1534500. || l5.chips >= 15345000. {
+            return None;
+        }
+        let z = i32::from(l5.z.wrapping_sub(self.z) as i16);
+        let z = if z.abs() == 403199 % 65536 {
+            -z.signum()
+        } else {
+            z
+        };
+        Some(
+            C * (f64::from(z) * 1.5 + (l5.chips / 10. - self.chips) / 1023000.
+                - f64::from(skew_ms) / 1000.),
+        )
+    }
     pub fn transmit(&self, tow: f64) -> Option<f64> {
         if self.state != 64 || self.chips >= 1534500. {
             return None;
@@ -180,6 +197,27 @@ pub fn solve(obs: &[Observation]) -> Option<Solution> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn l5_range_clock_offset() {
+        let mut a = Channel {
+            state: 64,
+            cn0: 35,
+            z: 0,
+            chips: 1023.,
+        };
+        let mut b = Channel {
+            state: 64,
+            cn0: 30,
+            z: 403199u32 as u16,
+            chips: 15345000. - 10230.,
+        };
+        assert!(a.range_difference(&b, -2).unwrap().abs() < 1e-5);
+        a.z = 1;
+        b.z = 0;
+        assert!(a.range_difference(&b, -2).unwrap().abs() < 1e-5);
+        b.state = 32;
+        assert!(a.range_difference(&b, -2).is_none());
+    }
     #[test]
     fn week_wrap() {
         let mut m = Channel {

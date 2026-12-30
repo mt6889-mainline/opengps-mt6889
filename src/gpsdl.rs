@@ -3,6 +3,7 @@
 //! operations but no poll callback. This executable is single-threaded.
 use crate::protocol::{self, Decoder, Transport, invalid};
 use std::{
+    ffi::CStr,
     fs::{self, File, OpenOptions},
     io::{self, Error, ErrorKind},
     os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
@@ -89,7 +90,7 @@ pub struct Link {
     pub running: bool,
 }
 impl Link {
-    pub fn open() -> io::Result<Self> {
+    pub fn open(dual: bool) -> io::Result<(Self, Option<Self>)> {
         let dt = fs::read("/proc/device-tree/compatible")?;
         for name in [b"oppo,cph2201".as_slice(), b"mediatek,mt6885"] {
             if !dt.split(|&b| b == 0).any(|c| c == name) {
@@ -105,11 +106,21 @@ impl Link {
         lock.try_lock().map_err(Error::from)?;
         idle()?;
         signals()?;
+        // Both descriptors share the same open file description for the lock.
+        let l1 = Self::open_device(lock, c"/dev/gpsdl0")?;
+        let l5 = if dual {
+            Some(Self::open_device(l1._lock.try_clone()?, c"/dev/gpsdl1")?)
+        } else {
+            None
+        };
+        Ok((l1, l5))
+    }
+    fn open_device(lock: File, path: &CStr) -> io::Result<Self> {
         let device = bounded(4, || {
             // Avoid automatic EINTR retries in File::open.
             let fd = unsafe {
                 libc::open(
-                    c"/dev/gpsdl0".as_ptr(),
+                    path.as_ptr(),
                     libc::O_RDWR | libc::O_NOFOLLOW | libc::O_CLOEXEC,
                 )
             };

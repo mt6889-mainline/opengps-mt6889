@@ -1,29 +1,37 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! MT6885 L1 search scheduling and location reports.
+//! MT6885 L1 and L5 search scheduling and location reports.
 use crate::{
     nav::{Navigation, UNIX_OFFSET, WEEK},
-    protocol::{Transport, invalid, words},
+    protocol::{Band, Transport, invalid, words},
     solve::{self, Channel, Observation},
 };
 use std::{collections::VecDeque, io};
 
 #[derive(Default)]
-pub struct Engine {
-    nav: [Navigation; 32],
+struct Tracker {
     channels: [Channel; 32],
     temp: Option<u16>,
     last_ms: Option<u32>,
+    epochs: u64,
+    peak: usize,
+}
+
+#[derive(Default)]
+pub struct Engine {
+    nav: [Navigation; 32],
+    l1: Tracker,
+    l5: Tracker,
+    paired: u64,
+    close: u64,
     recent: VecDeque<[f64; 3]>,
     last_time: i64,
-    pub epochs: u64,
-    peak: usize,
     synced: usize,
     clean: u64,
     fixes: u64,
 }
-impl Engine {
+impl Tracker {
     fn command(&self, link: &mut impl Transport, ms: u32, now: f64) -> io::Result<()> {
-        let temp = self.temp.ok_or_else(|| invalid("missing L1 temperature"))?;
+        let temp = self.temp.ok_or_else(|| invalid("missing temperature"))?;
         let next = ms.wrapping_add(1000);
         link.send(0xfe00, &words(&[(next >> 16) as u16, next as u16]))?;
         // No learned oscillator correction at cold start.
@@ -54,49 +62,102 @@ impl Engine {
         link.send(0xfe1c, &[])?;
         link.send(0xfe05, &[0x29, 0])
     }
-    pub fn feed(
+    fn feed(
         &mut self,
         link: &mut impl Transport,
+        band: Band,
         kind: u16,
         p: &[u8],
         now: f64,
-    ) -> io::Result<Option<[u8; 108]>> {
+    ) -> io::Result<bool> {
+        let (thermal, clock) = match band {
+            Band::L1 => (46, 54),
+            Band::L5 => (42, 47),
+        };
         match kind {
-            0xfe42 if p.len() == 46 => self.temp = Some(u16::from_le_bytes([p[12], p[13]])),
+            0xfe42 if p.len() == thermal => self.temp = Some(u16::from_le_bytes([p[12], p[13]])),
             0xfe29 if p.len() == 67 && p[2] == 1 && (1..=32).contains(&p[1]) => {
                 self.channels[usize::from(p[1] - 1)] = Channel::parse(p)
             }
-            0xfe2b if p.len() == 46 && (1..=32).contains(&p[2]) => {
-                self.clean += u64::from(self.nav[usize::from(p[2] - 1)].feed(p, now));
-            }
             0xfe2c => {
-                if p.len() != 54 {
-                    return Err(invalid("bad L1 clock report"));
+                if p.len() != clock {
+                    return Err(invalid("bad GPS clock report"));
                 }
                 let ms = u32::from_le_bytes([p[2], p[3], p[0], p[1]]);
-                if self.last_ms.replace(ms) == Some(ms) {
+                if self.last_ms == Some(ms) || self.temp.is_none() {
                     self.channels.fill(Channel::default());
-                    return Ok(None);
+                    return Ok(false);
                 }
                 self.command(link, ms, now)?;
-                return Ok(Some(self.epoch(now)));
+                self.last_ms = Some(ms);
+                self.epochs += 1;
+                self.peak = self
+                    .peak
+                    .max(self.channels.iter().filter(|c| c.state == 64).count());
+                return Ok(true);
             }
             _ => {}
         }
-        Ok(None)
+        Ok(false)
     }
-    fn epoch(&mut self, now: f64) -> [u8; 108] {
+}
+
+impl Engine {
+    pub fn epochs(&self) -> u64 {
+        self.l1.epochs
+    }
+
+    pub fn feed(
+        &mut self,
+        link: &mut impl Transport,
+        band: Band,
+        kind: u16,
+        p: &[u8],
+        now: f64,
+    ) -> io::Result<bool> {
+        if band == Band::L5 {
+            return self.l5.feed(link, band, kind, p, now);
+        }
+        if kind == 0xfe2b && p.len() == 46 && (1..=32).contains(&p[2]) {
+            self.clean += u64::from(self.nav[usize::from(p[2] - 1)].feed(p, now));
+        }
+        self.l1.feed(link, band, kind, p, now)
+    }
+
+    // Both DSPs report the same millisecond counter, sometimes 2 ms apart.
+    // Consume a missing epoch on its own link, retaining a future one until
+    // the other link catches up. Never reuse the previous second's tracks.
+    pub fn needs_l5(&mut self) -> bool {
+        if matches!((self.l1.last_ms, self.l5.last_ms), (Some(a),Some(b)) if (a.wrapping_sub(b) as i32) <= 2)
+        {
+            return false;
+        }
+        self.l5.channels.fill(Channel::default());
+        true
+    }
+    pub fn epoch(&mut self, now: f64) -> [u8; 108] {
+        if let (Some(a), Some(b)) = (self.l1.last_ms, self.l5.last_ms) {
+            let skew = b.wrapping_sub(a) as i32;
+            if skew.unsigned_abs() <= 2 {
+                for (l1, l5) in self.l1.channels.iter().zip(self.l5.channels.iter()) {
+                    if let Some(d) = l1.range_difference(l5, skew) {
+                        self.paired += 1;
+                        self.close += u64::from(d.abs() < 100.);
+                    }
+                }
+                self.l5.channels.fill(Channel::default());
+            }
+        }
         let tow = now % WEEK;
         let mut out = [0; 108];
         out[..4].copy_from_slice(b"OGP1");
         let mut obs = Vec::new();
         let mut used = Vec::new();
-        let (mut locked, mut synced) = (0, 0);
-        for (i, m) in self.channels.iter().enumerate() {
+        let mut synced = 0;
+        for (i, m) in self.l1.channels.iter().enumerate() {
             if m.state != 64 {
                 continue;
             }
-            locked += 1;
             let orbit = self.nav[i].orbit(now);
             out[44 + 2 * i] = m.cn0;
             out[45 + 2 * i] = 1 | (u8::from(orbit.is_some()) << 2);
@@ -108,9 +169,7 @@ impl Engine {
                 }
             }
         }
-        self.channels.fill(Channel::default());
-        self.epochs += 1;
-        self.peak = self.peak.max(locked);
+        self.l1.channels.fill(Channel::default());
         self.synced = self.synced.max(synced);
         let Some(solution) = solve::solve(&obs) else {
             self.recent.clear();
@@ -154,8 +213,14 @@ impl Engine {
         let count = self.nav.iter().filter(|n| n.orbit(now).is_some()).count();
         eprintln!(
             "epochs={} peak_locked={} peak_synced={} clean_lnav={} orbits={} stable_epochs={}",
-            self.epochs, self.peak, self.synced, self.clean, count, self.fixes
+            self.l1.epochs, self.l1.peak, self.synced, self.clean, count, self.fixes
         );
+        if self.l5.epochs > 0 {
+            eprintln!(
+                "l5_epochs={} l5_peak_locked={} paired={} within_100m={}",
+                self.l5.epochs, self.l5.peak, self.paired, self.close
+            );
+        }
     }
 }
 
@@ -171,6 +236,47 @@ mod tests {
         fn receive(&mut self) -> io::Result<(u16, Vec<u8>)> {
             unreachable!()
         }
+    }
+    #[test]
+    fn separate_search_clocks_and_satellites() {
+        let mut gps = Engine::default();
+        let mut mock = Mock(vec![]);
+        let now = WEEK * 2400. + 8.;
+        let mut ch = [0u8; 67];
+        ch[1..4].copy_from_slice(&[3, 1, 35]);
+        ch[6] = 64;
+        for (band, thermal, len, tick) in
+            [(Band::L1, 46, 54, 0u32), (Band::L5, 42, 47, u32::MAX - 1)]
+        {
+            let mut clock = vec![0; len];
+            clock[..4].copy_from_slice(&tick.rotate_left(16).to_le_bytes());
+            gps.feed(&mut mock, band, 0xfe42, &vec![0; thermal], now)
+                .unwrap();
+            gps.feed(&mut mock, band, 0xfe29, &ch, now).unwrap();
+            assert!(gps.feed(&mut mock, band, 0xfe2c, &clock, now).unwrap());
+        }
+        assert_eq!(mock.0.len(), 14);
+        assert_eq!(mock.0[0].1, words(&[0, 1000]));
+        assert_eq!(mock.0[7].1, words(&[0, 998]));
+        assert!(!gps.needs_l5());
+        gps.epoch(now);
+        assert_eq!(gps.paired, 1);
+        assert!(gps.l5.channels.iter().all(|m| m.state == 0));
+        gps.l1.last_ms = Some(1000);
+        assert!(gps.needs_l5());
+        gps.l5.last_ms = Some(2000);
+        gps.l5.channels[2] = Channel::parse(&ch);
+        assert!(!gps.needs_l5());
+        gps.epoch(now + 1.);
+        assert_eq!(gps.l5.channels[2].state, 64);
+        assert_eq!(gps.paired, 1);
+        gps.l1.last_ms = Some(2000);
+        gps.epoch(now + 2.);
+        assert_eq!(gps.l5.channels[2].state, 0);
+        assert!(
+            gps.feed(&mut mock, Band::L5, 0xfe2c, &[0; 54], now)
+                .is_err()
+        );
     }
     #[test]
     fn synthetic_cold_start() {
@@ -201,19 +307,21 @@ mod tests {
                 data[13] = (how >> 8) as u8;
                 data[12] = how as u8;
                 let t = 2444. * WEEK + f64::from((how >> 7) * 6);
-                gps.feed(&mut mock, 0xfe2b, &data, t).unwrap();
+                gps.feed(&mut mock, Band::L1, 0xfe2b, &data, t).unwrap();
             }
             assert_eq!(gps.nav.iter().any(|n| n.orbit(now).is_some()), offset == 30);
         }
-        gps.feed(&mut mock, 0xfe42, &[0; 46], now).unwrap();
+        gps.feed(&mut mock, Band::L1, 0xfe42, &[0; 46], now)
+            .unwrap();
         for i in 0..4u8 {
             let t = now + f64::from(i);
             for (_, p) in frames.iter().filter(|(tag, _)| *tag == i.to_string()) {
-                gps.feed(&mut mock, 0xfe29, p, t).unwrap();
+                gps.feed(&mut mock, Band::L1, 0xfe29, p, t).unwrap();
             }
             let mut clock = [0; 54];
             clock[2] = i;
-            let report = gps.feed(&mut mock, 0xfe2c, &clock, t).unwrap().unwrap();
+            assert!(gps.feed(&mut mock, Band::L1, 0xfe2c, &clock, t).unwrap());
+            let report = gps.epoch(t);
             assert_eq!(&report[..4], b"OGP1");
             let time = i64::from_le_bytes(report[4..12].try_into().unwrap());
             if i != 2 {
